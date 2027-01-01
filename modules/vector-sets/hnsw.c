@@ -88,6 +88,14 @@
 #define VSET_USE_AVX512_VPOPCNT 0
 #endif
 
+/* VNNI intrinsics and runtime feature detection require newer compilers. */
+#if defined(HAVE_AVX512) && \
+    ((defined(__clang__) && __clang_major__ >= 8) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 8))
+#define HAVE_AVX512_VNNI
+#define ATTRIBUTE_TARGET_AVX512_VNNI __attribute__((target("avx512f,avx512bw,avx512vnni")))
+#endif
+
 /* Include SIMD headers when supported */
 #if defined(HAVE_AVX2) || defined(HAVE_AVX512)
 #include <immintrin.h>
@@ -302,10 +310,28 @@ static inline float hnsw_vectors_distance_bin(const uint64_t *x, const uint64_t 
 ATTRIBUTE_TARGET_AVX512
 float vectors_distance_float_avx512(const float *x, const float *y, uint32_t dim) {
     __m512 sum = _mm512_setzero_ps();
-    uint32_t i;
+    uint32_t i = 0;
+
+    /* Use four independent accumulators to hide FMA latency on larger vectors. */
+    if (dim >= 128) {
+        __m512 sum1 = _mm512_setzero_ps();
+        __m512 sum2 = _mm512_setzero_ps();
+        __m512 sum3 = _mm512_setzero_ps();
+        for (; i + 63 < dim; i += 64) {
+            sum = _mm512_fmadd_ps(_mm512_loadu_ps(&x[i]),
+                                  _mm512_loadu_ps(&y[i]), sum);
+            sum1 = _mm512_fmadd_ps(_mm512_loadu_ps(&x[i + 16]),
+                                   _mm512_loadu_ps(&y[i + 16]), sum1);
+            sum2 = _mm512_fmadd_ps(_mm512_loadu_ps(&x[i + 32]),
+                                   _mm512_loadu_ps(&y[i + 32]), sum2);
+            sum3 = _mm512_fmadd_ps(_mm512_loadu_ps(&x[i + 48]),
+                                   _mm512_loadu_ps(&y[i + 48]), sum3);
+        }
+        sum = _mm512_add_ps(_mm512_add_ps(sum, sum1), _mm512_add_ps(sum2, sum3));
+    }
     
     /* Process 16 floats at a time with AVX512 */
-    for (i = 0; i + 15 < dim; i += 16) {
+    for (; i + 15 < dim; i += 16) {
         __m512 vx = _mm512_loadu_ps(&x[i]);
         __m512 vy = _mm512_loadu_ps(&y[i]);
         sum = _mm512_fmadd_ps(vx, vy, sum);
@@ -423,6 +449,54 @@ float vectors_distance_float(const float *x, const float *y, uint32_t dim) {
 }
 
 /* Q8 quants dotproduct. We do integer math and later fix it by range. */
+#if defined(HAVE_AVX512_VNNI)
+/* AVX512-VNNI optimized dot product for Q8 vectors.
+ *
+ * VPDPBUSD computes, per 32-bit lane, the dot product of 4 unsigned bytes
+ * with 4 signed bytes. Our operands are both signed int8, so we bias one
+ * operand by +128 (a single XOR on the sign bit) and subtract the induced
+ * 128 * sum(y) term with a second VPDPBUSD against a constant vector of 1s.
+ * Correct the bias in each lane before reducing the signed dot product. */
+ATTRIBUTE_TARGET_AVX512_VNNI
+static float vectors_distance_q8_avx512_vnni(const int8_t *x, const int8_t *y,
+                                            uint32_t dim, float range_a, float range_b) {
+    if (range_a == 0 || range_b == 0) {
+        return 1.0f;
+    }
+
+    const float scale_product = (range_a/127) * (range_b/127);
+    /* 128 in byte form (0x80) to bias the signed x operand to unsigned. */
+    const __m512i bias = _mm512_set1_epi8(-128);
+    const __m512i ones = _mm512_set1_epi8(1);
+    __m512i sum = _mm512_setzero_si512();
+    __m512i corr = _mm512_setzero_si512();
+    uint32_t i;
+
+    /* Process 64 int8 elements at a time. */
+    for (i = 0; i + 63 < dim; i += 64) {
+        __m512i vx = _mm512_loadu_si512((const void *)&x[i]);
+        __m512i vy = _mm512_loadu_si512((const void *)&y[i]);
+        __m512i vxu = _mm512_xor_si512(vx, bias);      /* x + 128, unsigned */
+        sum = _mm512_dpbusd_epi32(sum, vxu, vy);       /* (x+128) . y */
+        corr = _mm512_dpbusd_epi32(corr, ones, vy);    /* sum(y) */
+    }
+
+    int32_t dot = _mm512_reduce_add_epi32(_mm512_sub_epi32(sum, _mm512_slli_epi32(corr, 7)));
+
+    /* Handle remaining elements. */
+    for (; i < dim; i++) {
+        dot += ((int32_t)x[i]) * ((int32_t)y[i]);
+    }
+
+    float dotf = dot * scale_product;
+    float distance = 1.0f - dotf;
+
+    if (distance < 0) distance = 0;
+    else if (distance > 2) distance = 2;
+    return distance;
+}
+#endif /* HAVE_AVX512_VNNI */
+
 #if defined(HAVE_AVX512)
 /* AVX512 optimized dot product for Q8 vectors */
 ATTRIBUTE_TARGET_AVX512
@@ -561,6 +635,11 @@ float vectors_distance_q8(const int8_t *x, const int8_t *y, uint32_t dim,
                         float range_a, float range_b) {
 #if defined(HAVE_AVX512)
     if (dim >= 64 && VSET_USE_AVX512) {
+#if defined(HAVE_AVX512_VNNI)
+        if (__builtin_cpu_supports("avx512vnni")) {
+            return vectors_distance_q8_avx512_vnni(x, y, dim, range_a, range_b);
+        }
+#endif
         return vectors_distance_q8_avx512(x, y, dim, range_a, range_b);
     }
 #endif
